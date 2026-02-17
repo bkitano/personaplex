@@ -697,7 +697,19 @@ class LMGen(StreamingModule[_LMGenState]):
         self.voice_prompt_audio: Optional[torch.Tensor] = None
         self.voice_prompt_cache: Optional[torch.Tensor] = None
         self.voice_prompt_embeddings: Optional[torch.Tensor] = None
+        self._text_phrase_bank_tokens: Optional[list[list[int]]] = None
+        self._text_phrase_prefixes: Optional[list[list[int]]] = None
         #self.voice_prompt_mimi_streaming_state: Optional[StreamingStateDict] = None
+
+    def set_text_phrase_bank(self, phrase_bank_tokens: Optional[list[list[int]]]) -> None:
+        """Constrain text decoding to a phrase bank represented as token id sequences."""
+        if not phrase_bank_tokens:
+            self._text_phrase_bank_tokens = None
+            self._text_phrase_prefixes = None
+            return
+        cleaned = [phrase for phrase in phrase_bank_tokens if len(phrase) > 0]
+        self._text_phrase_bank_tokens = cleaned if cleaned else None
+        self._text_phrase_prefixes = None
 
     def _init_streaming_state(self, batch_size: int) -> _LMGenState:
         lm_model = self.lm_model
@@ -721,7 +733,46 @@ class LMGen(StreamingModule[_LMGenState]):
         graphed_embeddings = CUDAGraphed(lm_model.forward_embeddings, disable=disable)
         graphed_depth = CUDAGraphed(self.depformer_step, disable=disable)
 
+        if self._text_phrase_bank_tokens is not None:
+            self._text_phrase_prefixes = [[] for _ in range(batch_size)]
+        else:
+            self._text_phrase_prefixes = None
+
         return _LMGenState(cache, provided, initial, graphed_main, graphed_embeddings, graphed_depth)
+
+    def _allowed_text_tokens(self, batch_idx: int) -> Optional[set[int]]:
+        if self._text_phrase_bank_tokens is None or self._text_phrase_prefixes is None:
+            return None
+
+        prefix = self._text_phrase_prefixes[batch_idx]
+        candidates = [
+            phrase
+            for phrase in self._text_phrase_bank_tokens
+            if len(phrase) > len(prefix) and phrase[: len(prefix)] == prefix
+        ]
+        if not candidates:
+            prefix.clear()
+            candidates = self._text_phrase_bank_tokens
+        return {phrase[len(prefix)] for phrase in candidates if len(phrase) > len(prefix)}
+
+    def _advance_text_phrase_state(self, selected_tokens: torch.Tensor) -> None:
+        if self._text_phrase_bank_tokens is None or self._text_phrase_prefixes is None:
+            return
+
+        for batch_idx, token in enumerate(selected_tokens.tolist()):
+            if token in (0, 1, 3):
+                continue
+            if token == 2:
+                self._text_phrase_prefixes[batch_idx].clear()
+                continue
+
+            prefix = self._text_phrase_prefixes[batch_idx]
+            prefix.append(token)
+            if not any(
+                len(phrase) >= len(prefix) and phrase[: len(prefix)] == prefix
+                for phrase in self._text_phrase_bank_tokens
+            ):
+                prefix.clear()
     
     @torch.no_grad()
     def prepare_step_input(self,
@@ -878,6 +929,17 @@ class LMGen(StreamingModule[_LMGenState]):
         lm_model = self.lm_model
 
         # Shape of text_logits should be [B, K_text=1, T=1, Card_text]
+        if self._text_phrase_bank_tokens is not None:
+            masked_logits = text_logits.clone()
+            for batch_idx in range(masked_logits.shape[0]):
+                allowed = self._allowed_text_tokens(batch_idx)
+                if not allowed:
+                    continue
+                disallowed_mask = torch.ones(masked_logits.shape[-1], dtype=torch.bool, device=masked_logits.device)
+                disallowed_mask[list(allowed)] = False
+                masked_logits[batch_idx, 0, 0, disallowed_mask] = -torch.inf
+            text_logits = masked_logits
+
         sampled_text_token = sample_token(
             text_logits.float(),
             self.use_sampling,
@@ -890,6 +952,7 @@ class LMGen(StreamingModule[_LMGenState]):
         sampled_text_token = sampled_text_token[:, 0, 0]  # shape is [B]
 
         next_text_token = torch.where(provided_[:, 0, 0], target_[:, 0, 0], sampled_text_token)
+        self._advance_text_phrase_state(next_text_token)
 
         if self.return_logits:
             sampled_audio_tokens, audio_logits = state.graphed_depth(next_text_token, transformer_out, target_[:,lm_model.audio_offset:,0], provided_[:,lm_model.audio_offset:,0]) # [B, K_audio, Card_audio]
@@ -1175,4 +1238,3 @@ class LMGen(StreamingModule[_LMGenState]):
             return tokens, all_logits
         else:
             return tokens
-

@@ -25,6 +25,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import json
 import asyncio
 from dataclasses import dataclass
 import random
@@ -84,6 +85,29 @@ def wrap_with_system_tags(text: str) -> str:
     if cleaned.startswith("<system>") and cleaned.endswith("<system>"):
         return cleaned
     return f"<system> {cleaned} <system>"
+
+
+def _parse_text_phrase_bank(raw_phrase_bank: str | None, tokenizer: sentencepiece.SentencePieceProcessor) -> Optional[list[list[int]]]:
+    if not raw_phrase_bank:
+        return None
+    try:
+        payload = json.loads(raw_phrase_bank)
+    except json.JSONDecodeError as exc:
+        raise ValueError("text_phrase_bank must be valid JSON.") from exc
+
+    if not isinstance(payload, list):
+        raise ValueError("text_phrase_bank must be a JSON array of phrases.")
+
+    phrase_tokens: list[list[int]] = []
+    for item in payload:
+        if not isinstance(item, str):
+            raise ValueError("text_phrase_bank values must be strings.")
+        tokens = tokenizer.encode(item)
+        if tokens:
+            phrase_tokens.append(tokens)
+    return phrase_tokens or None
+
+
 
 
 @dataclass
@@ -168,6 +192,8 @@ class ServerState:
             else:
                 self.lm_gen.load_voice_prompt(voice_prompt_path)
         self.lm_gen.text_prompt_tokens = self.text_tokenizer.encode(wrap_with_system_tags(request.query["text_prompt"])) if len(request.query["text_prompt"]) > 0 else None
+        phrase_bank = _parse_text_phrase_bank(request.query.get("text_phrase_bank"), self.text_tokenizer)
+        self.lm_gen.set_text_phrase_bank(phrase_bank)
         seed = int(request["seed"]) if "seed" in request.query else None
 
         async def recv_loop():
