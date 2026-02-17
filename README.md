@@ -152,6 +152,17 @@ You enjoy having a good conversation. Have a casual conversation about favorite 
 
 Use the prompt `You enjoy having a good conversation.` for the "Pause Handling", "Backchannel" and "Smooth Turn Taking" evaluation categories of FullDuplexBench.
 
+### Constraining text output to a phrase bank
+
+For strict “phone-tree”-style responses, the websocket endpoint supports an optional `text_phrase_bank` query parameter. Pass a JSON array of allowed phrases (strings), and the text decoder is constrained token-by-token so generated text can only follow one of those phrases.
+
+Example:
+```text
+text_phrase_bank=["Please say yes or no.","I can transfer you now.","Goodbye."]
+```
+
+This is enforced in the model server decode loop (not only at the client), so it works for dynamic phrase banks supplied per connection.
+
 ## Generalization
 
 Personaplex finetunes Moshi and benefits from the generalization capabilities of the underlying [Helium](https://kyutai.org/blog/2025-04-30-helium) LLM. Thanks to the broad training corpus of the backbone, we find that the model will respond plausibly to out-of-distribution prompts and lead to unexpected or fun conversations. We encourage experimentation with different prompts to test the model's emergent ability to handle scenarios outside its training distribution. As an inspiration we feature the following astronaut prompt in the WebUI:
